@@ -1,4 +1,4 @@
-from fastapi import FastAPI, BackgroundTasks, WebSocket, WebSocketDisconnect, Query
+from fastapi import FastAPI, BackgroundTasks, WebSocket, WebSocketDisconnect, Query, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 import asyncio
@@ -35,9 +35,13 @@ bots: dict[str, MarketMaker] = {}
 bot_threads: dict[str, threading.Thread] = {}
 active_bot_id: str = "digifinex"
 start_time = time.time()
+DISABLED_BOT_IDS = {"digifinex"} if os.environ.get("AIR_ONLY") == "1" else {"biconomy"}
 
 def register_bot(bot_id: str, config_path: str, default_exchange: str = "digifinex", default_symbol: str = "CTB_USDT", start_thread: bool = False):
     cfg = BotConfig(config_path=config_path, bot_id=bot_id)
+    if bot_id in DISABLED_BOT_IDS:
+        cfg.is_running = False
+        cfg.user_stopped = True
     if not os.path.exists(config_path):
         cfg.exchange = default_exchange
         cfg.symbol = default_symbol
@@ -53,13 +57,14 @@ def register_bot(bot_id: str, config_path: str, default_exchange: str = "digifin
     mm = MarketMaker(cfg)
     configs[bot_id] = cfg
     bots[bot_id] = mm
-    if start_thread and bot_id not in bot_threads:
+    if start_thread and bot_id not in bot_threads and bot_id not in DISABLED_BOT_IDS:
         t = threading.Thread(target=mm.run_mm_loop, daemon=True)
         bot_threads[bot_id] = t
         t.start()
     return cfg, mm
 
 def init_all_bots():
+    air_only = os.environ.get("AIR_ONLY") == "1"
     # 1. 기본 DigiFinex 봇 로드 (기존 config.json 이 있으면 config_digifinex.json 생성/동기화)
     if not os.path.exists("config_digifinex.json") and os.path.exists("config.json"):
         try:
@@ -72,8 +77,10 @@ def init_all_bots():
         except Exception:
             pass
 
-    register_bot("digifinex", "config_digifinex.json", default_exchange="digifinex", default_symbol="CTB_USDT")
-    register_bot("biconomy", "config_biconomy.json", default_exchange="biconomy", default_symbol="AIR_USDT")
+    if air_only:
+        register_bot("biconomy", "config_biconomy.json", default_exchange="biconomy", default_symbol="AIR_USDT")
+    else:
+        register_bot("digifinex", "config_digifinex.json", default_exchange="digifinex", default_symbol="CTB_USDT")
 
     # 추가 생성된 config_*.json 자동 검색 로드
     for path in sorted(glob.glob("config_*.json")):
@@ -81,14 +88,18 @@ def init_all_bots():
         m = re.match(r"^config_([a-zA-Z0-9_\-]+)\.json$", fname)
         if m:
             bid = m.group(1).lower()
-            if bid not in bots:
+            if bid not in bots and not (air_only and bid == "digifinex"):
                 register_bot(bid, path)
 
+if os.environ.get("AIR_ONLY") == "1":
+    active_bot_id = "biconomy"
 init_all_bots()
 
 def resolve_bot(bot_id: str = None, data: dict = None) -> tuple[str, BotConfig, MarketMaker]:
     global active_bot_id
     bid = bot_id or (data.get("bot_id") if isinstance(data, dict) else None) or active_bot_id
+    if os.environ.get("AIR_ONLY") == "1" and bid != "biconomy":
+        raise HTTPException(status_code=403, detail="AIR 전용 프로그램에서는 CTB 거래/API를 사용할 수 없습니다.")
     if bid not in bots:
         bid = active_bot_id if active_bot_id in bots else next(iter(bots.keys()))
     return bid, configs[bid], bots[bid]
@@ -98,7 +109,13 @@ def resolve_bot(bot_id: str = None, data: dict = None) -> tuple[str, BotConfig, 
 async def get_dashboard():
     path = get_resource_path("index.html")
     with open(path, "r", encoding="utf-8") as f:
-        return HTMLResponse(content=f.read())
+        content = f.read()
+    if os.environ.get("AIR_ONLY") == "1":
+        content = re.sub(r"\s*<button onclick=\"selectBot\('digifinex'\)[\s\S]*?</button>", "", content, count=1)
+        content = content.replace("let currentBotId = 'digifinex';", "let currentBotId = 'biconomy';")
+        content = content.replace("DigiFinex 내장 무중단 우회터널", "AIR 전용 거래 연결")
+        content = content.replace("한국 통신사 차단 자동 우회 (외부 무료 VPN 불필요 · 끊김 0%)", "AIR 전용 서버 연결 상태")
+    return HTMLResponse(content=content)
 
 @app.get("/api/bots")
 async def list_bots():
@@ -133,6 +150,8 @@ async def select_bot(data: dict):
 @app.post("/api/bots/create")
 async def create_bot(data: dict):
     global active_bot_id
+    if os.environ.get("AIR_ONLY") == "1":
+        return {"status": "error", "message": "AIR 전용 프로그램에서는 다른 코인 봇을 추가할 수 없습니다."}
     exchange = str(data.get("exchange", "digifinex")).strip().lower()
     symbol = str(data.get("symbol", "TOKEN_USDT")).strip().upper()
     raw_id = str(data.get("bot_id", "")).strip().lower()
@@ -165,6 +184,7 @@ async def get_status(bot_id: str = Query(default=None)):
         "base_asset": bot.get_base_asset_name(),
         "is_running": config.is_running,
         "btc_price": bot.current_btc_p,
+        "target_price": config.target_price,
         "air_target": bot.target_mid,
         "vol_ratio": bot.vol_ratio,
         "usdt_bal": bot.usdt_bal,
@@ -213,7 +233,17 @@ async def refresh_tunnel_status():
 @app.post("/api/toggle")
 async def toggle_bot(bot_id: str = Query(default=None), data: dict = {}):
     bid, config, bot = resolve_bot(bot_id=bot_id, data=data)
-    config.is_running = not config.is_running
+    if bid in DISABLED_BOT_IDS:
+        config.is_running = False
+        config.user_stopped = True
+        config.save_config()
+        return {"bot_id": bid, "is_running": False, "message": "이 봇은 프로그램에서 비활성화되어 있습니다."}
+    if "running" in data and data["running"] is not None:
+        config.is_running = bool(data["running"])
+    else:
+        config.is_running = not config.is_running
+    config.user_stopped = not config.is_running
+    config.save_config()
     if config.is_running:
         bot.recovery_history = []
         bot.recovery_in_progress = False
@@ -268,6 +298,23 @@ async def generate_grid(bot_id: str = Query(default=None), data: dict = {}):
     )
     return res
 
+@app.post("/api/rebuild_buy_walls")
+async def rebuild_buy_walls(bot_id: str = Query(default=None)):
+    """기존 매수벽만 제거하고 AIR 전용 10단계 매수벽을 다시 구성한다."""
+    bid, config, bot = resolve_bot(bot_id=bot_id)
+    if config.exchange.lower() != "biconomy":
+        return {"status": "error", "message": "AIR 봇에서만 사용할 수 있습니다."}
+    cancelled = 0
+    for order in bot.get_open_orders(config.symbol):
+        if str(order.get("side", "")).lower() == "buy":
+            oid = str(order.get("id", ""))
+            if oid:
+                bot.cancel_order(oid, config.symbol)
+                cancelled += 1
+                time.sleep(0.08)
+    bot.replenish_buy_walls_if_needed()
+    return {"status": "success", "bot_id": bid, "cancelled_buy_orders": cancelled, "levels": 10, "amount_usdt_per_level": 3.0}
+
 @app.get("/api/orderbook")
 async def get_orderbook(bot_id: str = Query(default=None)):
     bid, config, bot = resolve_bot(bot_id=bot_id)
@@ -277,18 +324,42 @@ async def get_orderbook(bot_id: str = Query(default=None)):
     bids = sorted(raw_bids, key=lambda x: float(x[0]), reverse=True) if raw_bids else []
     asks = sorted(raw_asks, key=lambda x: float(x[0]), reverse=False) if raw_asks else []
     
+    dec = 4 if (config.price_min >= 1.0 or (bids and float(bids[0][0]) >= 1.0)) else 8
     best_bid = float(bids[0][0]) if bids else 0.0
-    best_ask = float(asks[0][0]) if asks else 0.0
-    spread = max(0.0, best_ask - best_bid) if (bids and asks) else 0.0
-    dec = 4 if (config.price_min >= 1.0 or best_bid >= 1.0) else 8
+
+    # 🛡️ 외부 비정상 초고가 매도(예: 5000.0) 필터링
+    max_valid_ask = float(config.price_max or 999999.0)
+    if config.target_price and config.target_price >= 1.0:
+        max_valid_ask = min(max_valid_ask, round(config.target_price + 2.0, dec))
+
+    valid_asks = [a for a in asks if float(a[0]) <= max_valid_ask]
+    if valid_asks:
+        best_ask = float(valid_asks[0][0])
+    elif asks and float(asks[0][0]) <= max_valid_ask:
+        best_ask = float(asks[0][0])
+    elif config.target_price and config.target_price > 0:
+        best_ask = round(config.target_price + (0.05 if dec == 4 else 1e-7), dec)
+    else:
+        best_ask = float(asks[0][0]) if asks else 0.0
+
+    spread = max(0.0, best_ask - best_bid) if (bids and best_ask > best_bid) else 0.0
     box_pad = 0.002 if dec == 4 else (config.price_max - config.price_min) * 0.005
-    margin = max(10 ** (-dec), spread * 0.04)
+    max_margin = 0.05 if dec == 4 else 0.0001
+    margin = min(max_margin, max(10 ** (-dec), spread * 0.04))
+    
     min_sweep = round(best_bid + margin, dec)
     max_sweep = round(best_ask - margin, dec)
     if config.price_min > 0 and config.price_max > 0:
         min_sweep = max(min_sweep, round(config.price_min + box_pad, dec))
+        min_sweep = min(min_sweep, round(config.price_max - box_pad, dec))
         max_sweep = min(max_sweep, round(config.price_max - box_pad, dec))
-    mid_sweep = round((best_bid + best_ask) / 2.0, dec)
+        max_sweep = max(max_sweep, min_sweep)
+    
+    if min_sweep >= max_sweep:
+        mid_sweep = round((min_sweep + max_sweep) / 2.0, dec)
+    else:
+        ref_mid = float(config.target_price or ((min_sweep + max_sweep) / 2.0))
+        mid_sweep = round(max(min_sweep, min(ref_mid, max_sweep)), dec)
     return {
         "bot_id": bid,
         "best_bid": best_bid,
@@ -297,8 +368,8 @@ async def get_orderbook(bot_id: str = Query(default=None)):
         "min_sweep": min_sweep,
         "max_sweep": max_sweep,
         "mid_sweep": mid_sweep,
-        "bids": bids[:12],
-        "asks": asks[:12]
+        "bids": bids[:25],
+        "asks": asks[:25]
     }
 
 @app.post("/api/config")
@@ -307,10 +378,14 @@ async def update_config(data: dict, bot_id: str = Query(default=None)):
     if "exchange" in data: config.exchange = str(data["exchange"]).lower()
     if "symbol" in data: config.symbol = str(data["symbol"])
     if "beta" in data: config.beta = float(data["beta"])
-    if "interval" in data: config.interval = int(data["interval"])
+    if "interval" in data:
+        config.interval = float(data["interval"])
+        bot.log(f"⏱️ [거래빈도 설정] 거래빈도가 {config.interval}초 로 설정되었습니다.")
     if "target_price" in data:
         config.target_price = float(data["target_price"])
         bot.target_mid = config.target_price
+        bot.organic_price = config.target_price
+        bot.log(f"🎯 [기준가격 설정] 기준가격이 {config.target_price} USDT 로 설정되었습니다.")
     if "micro_range_enabled" in data:
         config.micro_range_enabled = bool(data["micro_range_enabled"])
     if "micro_gap" in data:
@@ -350,6 +425,7 @@ async def get_settings(bot_id: str = Query(default=None)):
         "telegram_chat_id": config.telegram_chat_id,
         "telegram_enabled": config.telegram_enabled,
         "target_price": config.target_price,
+        "interval": getattr(config, "interval", 5.0),
         "micro_range_enabled": config.micro_range_enabled,
         "micro_gap": config.micro_gap,
         "micro_width": config.micro_width,
@@ -373,9 +449,14 @@ async def save_settings(data: dict, bot_id: str = Query(default=None)):
     if "telegram_token" in data and "*" not in data["telegram_token"]: config.telegram_token = data["telegram_token"]
     if "telegram_chat_id" in data: config.telegram_chat_id = data["telegram_chat_id"]
     if "telegram_enabled" in data: config.telegram_enabled = data["telegram_enabled"]
+    if "interval" in data:
+        config.interval = float(data["interval"])
+        bot.log(f"⏱️ [거래빈도 설정] 거래빈도가 {config.interval}초 로 설정되었습니다.")
     if "target_price" in data:
         config.target_price = float(data["target_price"])
         bot.target_mid = config.target_price
+        bot.organic_price = config.target_price
+        bot.log(f"🎯 [기준가격 설정] 기준가격이 {config.target_price} USDT 로 설정되었습니다.")
     if "micro_range_enabled" in data:
         config.micro_range_enabled = bool(data["micro_range_enabled"])
     if "micro_gap" in data:
@@ -504,14 +585,85 @@ def open_browser():
     time.sleep(1.5) # 서버 부팅 대기
     webbrowser.open("http://localhost:8050")
 
+def start_bot_watchdog():
+    """
+    15초 단위 무중단 봇 상태 모니터링 워치독:
+    - 두 토큰(봇) 모두 15초마다 가동 상태 체크
+    - 스레드 종료 시 즉각 스레드 재생성 및 재가동
+    - 서킷 브레이커 상태: 10분(600초) 초과 시 즉각 서킷브레이커 해제 및 재가동
+    - 어떤 이유로든 봇이 멈춰있는 경우(is_running == False, Standby, Stopped 등): 즉각 봇 재가동(resume_bot)
+    """
+    def _watchdog_loop():
+        print("[Watchdog] 15초 단위 봇 상태 모니터링 워치독 가동 시작.")
+        while True:
+            try:
+                time.sleep(15)
+                now = time.time()
+                for bid, mm in list(bots.items()):
+                    if bid in DISABLED_BOT_IDS:
+                        continue
+                    cfg = configs.get(bid)
+                    if not cfg:
+                        continue
+                    
+                    # 1) 봇 백그라운드 스레드 생존 여부 점검
+                    t = bot_threads.get(bid)
+                    if t is None or not t.is_alive():
+                        mm.log(f"⚠️ [워치독 감시] 봇 실행 스레드가 중지되어 즉각 재시작합니다. ({bid})")
+                        new_t = threading.Thread(target=mm.run_mm_loop, daemon=True)
+                        bot_threads[bid] = new_t
+                        new_t.start()
+                    
+                    # 2) 서킷 브레이커 / 쿨다운 점검 (10분 초과 시 즉시 해제 및 재가동)
+                    if getattr(mm, "recovery_in_progress", False):
+                        rec_start = getattr(mm, "recovery_start_time", 0)
+                        cd_sec = getattr(mm, "cooldown_sec", 600)
+                        if (now - rec_start) >= cd_sec:
+                            mm.log(f"⚡ [워치독 감시] 서킷 브레이커/쿨다운({cd_sec // 60}분) 경과 감지 -> 즉각 재가동합니다. ({bid})")
+                            mm.resume_bot(f"서킷 브레이커 {cd_sec // 60}분 경과 워치독 재개")
+                        continue
+
+                    # 3) 사용자가 명시적으로 일시정지/중단(user_stopped)했거나 정지 상태인 경우 강제 재가동에서 제외
+                    if getattr(cfg, "user_stopped", False) or not cfg.is_running:
+                        continue
+
+                    # 4) 10분(600초) 이상 무체결/교착 상태 감지 시 강제 재가동 및 호가망 복구
+                    last_trade = getattr(mm, "last_trade_time", now)
+                    if (now - last_trade) >= 600:
+                        mm.log(f"⚡ [워치독 감시] 10분 이상 무체결({int(now - last_trade)}초 경과) 교착 상태 감지! 호가망 강제 초기화 및 즉각 재가동합니다. ({bid})")
+                        mm.last_trade_time = now
+                        mm.resume_bot("10분 무체결 교착 상태 워치독 자동 복구")
+            except Exception as e:
+                print(f"[Watchdog] 모니터링 루프 오류: {e}")
+
+    t = threading.Thread(target=_watchdog_loop, daemon=True)
+    t.start()
+
 @app.on_event("startup")
 async def startup_event():
     # 등록된 모든 봇을 각각의 독립 스레드에서 실행 (서로 간섭 없이 동시 가동 가능)
     for bid, mm in bots.items():
+        if bid in DISABLED_BOT_IDS:
+            mm.config.is_running = False
+            mm.config.user_stopped = True
+            mm.last_status = "Disabled"
+            continue
+        cfg = configs.get(bid)
+        if cfg:
+            if getattr(cfg, "user_stopped", False):
+                cfg.is_running = False
+                mm.last_status = "Stopped (Standby)"
+            else:
+                cfg.is_running = True
+                mm.last_status = "Active"
+
         if bid not in bot_threads:
             t = threading.Thread(target=mm.run_mm_loop, daemon=True)
             bot_threads[bid] = t
             t.start()
+    
+    # 15초 단위 상시 봇 모니터링 및 자동 재가동 워치독 시작
+    start_bot_watchdog()
     
     if os.environ.get("NO_BROWSER") != "1":
         threading.Thread(target=open_browser, daemon=True).start()

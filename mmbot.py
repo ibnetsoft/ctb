@@ -9,6 +9,12 @@ import json
 import urllib.parse
 import threading
 from datetime import datetime
+import socket
+from urllib3.util import connection
+try:
+    connection.allowed_gai_family = lambda: socket.AF_INET
+except Exception:
+    pass
 
 from tunnel_manager import tunnel_mgr
 
@@ -296,16 +302,32 @@ class BiconomyClient:
         payload = dict(params)
         payload["api_key"] = self.api_key
         payload["sign"] = self.make_sign(payload)
-        sess = self.fast_session2 if use_secondary_session else self.session
-        try:
-            res = sess.post(self.base_url + endpoint, data=payload, timeout=10)
-            result = res.json()
-            if result.get("code") != 0 and result.get("code") != 10:
-                self.log(f"[Biconomy] API 오류 [{endpoint}]: {result}")
-            return result
-        except Exception as e:
-            self.log(f"[Biconomy] 네트워크 오류 [{endpoint}]: {e}")
-            return {}
+        for attempt in range(2):
+            sess = self.fast_session2 if use_secondary_session else self.session
+            try:
+                res = sess.post(self.base_url + endpoint, data=payload, timeout=10)
+                result = res.json()
+                if result.get("code") != 0 and result.get("code") != 10:
+                    self.log(f"[Biconomy] API 오류 [{endpoint}]: {result}")
+                return result
+            except Exception as e:
+                if attempt == 0:
+                    try:
+                        sess.close()
+                    except Exception:
+                        pass
+                    new_sess = requests.Session()
+                    new_sess.trust_env = False
+                    new_sess.headers.update({"X-SITE-ID": "127", "Connection": "keep-alive"})
+                    if use_secondary_session:
+                        self.fast_session2 = new_sess
+                    else:
+                        self.session = new_sess
+                    time.sleep(0.1)
+                    continue
+                self.log(f"[Biconomy] 네트워크 오류 [{endpoint}]: {e}")
+                return {}
+        return {}
 
     def place_simultaneous_wash_pair(self, symbol: str, price: float, amount: float, head_start_sec: float = 0.03) -> tuple:
         """
@@ -339,12 +361,29 @@ class BiconomyClient:
             f_buy = ex.submit(_fire_buy)
             res_sell = f_sell.result()
             res_buy = f_buy.result()
+
+        # 🛡️ [고아 주문 즉시 회수 가드] 한쪽만 성공하고 반대쪽이 실패/네트워크 오류난 경우 성공 주문 즉시 취소
+        sell_code = res_sell.get("code")
+        buy_code = res_buy.get("code")
+        if sell_code == 0 and buy_code != 0:
+            s_id = str((res_sell.get("result") or {}).get("id") or res_sell.get("order_id") or "")
+            if s_id:
+                time.sleep(0.05)
+                self.cancel_order(s_id, symbol)
+                self.log(f"⚠️ [Biconomy 짝불일치 회수] 후매수 실패({buy_code})로 선매도({s_id}) 즉시 취소")
+        elif buy_code == 0 and sell_code != 0:
+            b_id = str((res_buy.get("result") or {}).get("id") or res_buy.get("order_id") or "")
+            if b_id:
+                time.sleep(0.05)
+                self.cancel_order(b_id, symbol)
+                self.log(f"⚠️ [Biconomy 짝불일치 회수] 선매도 실패({sell_code})로 후매수({b_id}) 즉시 취소")
+
         return res_sell, res_buy
 
     def get_orderbook(self, symbol: str) -> dict:
         sym = symbol.upper()
         try:
-            res = self.session.get(f"{self.base_url}/api/v1/depth", params={"symbol": sym}, timeout=10)
+            res = self.session.get(f"{self.base_url}/api/v1/depth", params={"symbol": sym, "size": 50}, timeout=10)
             data = res.json()
             result = data.get("result") if isinstance(data.get("result"), dict) else data
             raw_bids = result.get("bids", []) if isinstance(result, dict) else []
@@ -463,6 +502,8 @@ class BotConfig:
         self.pause_duration = 30
         self.auto_recovery_enabled = True
         self.auto_recovery_delay = 30
+        self.circuit_breaker_delay = 600  # 완전 중단(서킷 브레이커) 시 10분 쿨다운 후 자동 재가동
+        self.user_stopped = False
         
         self.load_config()
 
@@ -481,6 +522,7 @@ class BotConfig:
                     self.telegram_chat_id = data.get("telegram_chat_id", self.telegram_chat_id)
                     self.telegram_enabled = data.get("telegram_enabled", self.telegram_enabled)
                     self.target_price = float(data.get("target_price", self.target_price))
+                    self.interval = float(data.get("interval", getattr(self, "interval", 5.0)))
                     self.micro_range_enabled = bool(data.get("micro_range_enabled", self.micro_range_enabled))
                     self.micro_gap = float(data.get("micro_gap", self.micro_gap))
                     self.micro_width = float(data.get("micro_width", self.micro_width))
@@ -493,6 +535,8 @@ class BotConfig:
                     self.pause_duration = int(data.get("pause_duration", self.pause_duration))
                     self.auto_recovery_enabled = bool(data.get("auto_recovery_enabled", self.auto_recovery_enabled))
                     self.auto_recovery_delay = int(data.get("auto_recovery_delay", self.auto_recovery_delay))
+                    self.circuit_breaker_delay = int(data.get("circuit_breaker_delay", self.circuit_breaker_delay))
+                    self.user_stopped = bool(data.get("user_stopped", self.user_stopped))
                     if not self.name:
                         self.name = f"{self.exchange.upper()} ({self.symbol})"
             except Exception as e:
@@ -510,6 +554,7 @@ class BotConfig:
             "telegram_chat_id": self.telegram_chat_id,
             "telegram_enabled": self.telegram_enabled,
             "target_price": self.target_price,
+            "interval": getattr(self, "interval", 5.0),
             "micro_range_enabled": self.micro_range_enabled,
             "micro_gap": self.micro_gap,
             "micro_width": self.micro_width,
@@ -519,7 +564,9 @@ class BotConfig:
             "price_step": self.price_step,
             "auto_pause_enabled": self.auto_pause_enabled,
             "run_duration": self.run_duration,
-            "pause_duration": self.pause_duration
+            "pause_duration": self.pause_duration,
+            "circuit_breaker_delay": getattr(self, "circuit_breaker_delay", 600),
+            "user_stopped": bool(getattr(self, "user_stopped", False))
         }
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
@@ -539,7 +586,11 @@ class MarketMaker:
         self.config = config
         self.init_client()
 
-        self.target_mid = 0.0
+        self.target_mid = float(self.config.target_price or 0.0)
+        self.organic_price = float(self.config.target_price or 0.0)
+        self.regime = "RANDOM_WALK"
+        self.regime_steps_left = 5
+        self.momentum = 0.0
         self.vol_ratio = 1.0
         self.loop_count = 0
         self.current_btc_p = 0.0
@@ -560,9 +611,10 @@ class MarketMaker:
         self.cycle_index = 0
 
         # 외부인 체결 상한선 추적 (이 가격보다 높은 가격으로는 절대 거래하지 않음)
-        self.last_external_sale_price = 0.00000136
+        self.last_external_sale_price = getattr(self.config, 'target_price', None) or 0.00000010
         self.recovery_history = []
         self.recovery_in_progress = False
+        self.last_trade_time = time.time()
 
     def init_client(self):
         """거래소 설정에 맞춰 클라이언트 인스턴스 생성"""
@@ -613,13 +665,29 @@ class MarketMaker:
         return self.client.get_open_orders(symbol)
 
     def place_order(self, symbol: str, side: int, price: float, amount: float):
+        dec = 4 if self.config.price_min >= 1.0 else 8
         # 🛡️ 박스권 절대 강제 방어: 설정된 min/max 범위를 벗어나는 모든 주문 원천 차단
         if self.config.price_min > 0 and self.config.price_max > 0:
-            dec = 4 if self.config.price_min >= 1.0 else 8
             tol = 0.0001 if self.config.price_min >= 1.0 else 1e-8
             if price < (self.config.price_min - tol) or price > (self.config.price_max + tol):
                 self.log(f"🚨 [박스권 강제 차단] 주문 가격({price:.{dec}f})이 박스권 [{self.config.price_min:.{dec}f} ~ {self.config.price_max:.{dec}f}] 밖이므로 발주를 전면 차단합니다.")
                 return {"code": -999, "message": f"Box range violation: {price} not in [{self.config.price_min}, {self.config.price_max}]"}
+
+        # 🛡️ [절대 고가 매수 원천 차단] 외부인이 호가창에 올린 높은 매도 호가를 매수하는 행위 100% 원천 차단
+        side_val = str(side).lower()
+        if side_val in ("2", "buy"):
+            ref_target = float(self.config.target_price or getattr(self, "target_mid", 0) or 0)
+            if ref_target > 0:
+                # CTB 등 1달러 이상 코인: 타겟가 대비 최대 +0.25 USDT 이내만 매수 허용 (외부 고가 매도벽 매수 원천 방지)
+                # 사토시 코인: 타겟가 대비 최대 +20% 이내만 매수 허용
+                max_dev = 0.25 if ref_target >= 1.0 else max(2e-8, ref_target * 0.20)
+                max_buy_ceiling = round(ref_target + max_dev, dec)
+                if self.config.price_max > 0:
+                    max_buy_ceiling = min(max_buy_ceiling, self.config.price_max)
+                if price > max_buy_ceiling:
+                    self.log(f"🛑 [절대 고가 매수 원천 차단] 매수 가격({price:.{dec}f})이 안전 매수 상한선({max_buy_ceiling:.{dec}f})을 초과하여 발주를 즉시 거부했습니다. (외부 고가 매도 호가 매수 원천 방지)")
+                    return {"code": -998, "message": f"High price buy rejected: {price} > {max_buy_ceiling}"}
+
         return self.client.place_order(symbol, side, price, amount)
 
     def cancel_order(self, order_id: str, symbol: str):
@@ -653,6 +721,30 @@ class MarketMaker:
                 self.log(f"🧹 [매도 주문 전량 긴급 취소] 잔여 매도 주문 {cancelled}건을 전량 즉시 취소했습니다. (매도 방치 0건)")
         except Exception as e:
             self.log(f"⚠️ 매도 주문 취소 중 예외 발생: {e}")
+        return cancelled
+
+    def cancel_all_buy_orders(self, symbol: str = None) -> int:
+        """
+        호가창에 남아있는 모든 매수(Bid) 주문만 감지하여 취소합니다.
+        """
+        sym = symbol or self.config.symbol
+        cancelled = 0
+        try:
+            orders = self.get_open_orders(sym)
+            if not orders:
+                return 0
+            for o in orders:
+                side_str = str(o.get("side", "")).lower()
+                if side_str in ("buy", "2", "bid"):
+                    oid = str(o.get("id", ""))
+                    if oid:
+                        self.cancel_order(oid, sym)
+                        cancelled += 1
+                        time.sleep(0.04)
+            if cancelled > 0:
+                self.log(f"🧹 [매수 주문 전량 취소] 잔여 매수 주문 {cancelled}건을 취소했습니다.")
+        except Exception as e:
+            self.log(f"⚠️ 매수 주문 취소 중 예외 발생: {e}")
         return cancelled
 
     def update_orderbook_seamlessly(self, center_price: float = None, levels: int = 12, min_price: float = None, max_price: float = None) -> dict:
@@ -702,8 +794,11 @@ class MarketMaker:
 
                 if side == "sell":
                     # 매도 주문이 새로운 중심가보다 아래이거나 너무 가까우면 취소 대상 (충돌 방지)
+                    max_ask_ceiling = round(center_price + 1.5, dec) if min_p >= 1.0 else (max_p + tol)
                     if p <= (center_price + inner_gap):
                         inner_conflicts.append((oid, f"중심가 근접 매도({p:.{dec}f})"))
+                    elif p > max_ask_ceiling:
+                        inner_conflicts.append((oid, f"상한초과 매도({p:.{dec}f})"))
                     else:
                         existing_sells.append({"id": oid, "price": p, "amount": amt})
                 elif side == "buy":
@@ -868,7 +963,7 @@ class MarketMaker:
         safe_min = round(min_p + 0.08 * scale, dec)
         safe_max = round(max_p - 0.08 * scale, dec)
 
-        if not hasattr(self, 'organic_price') or self.organic_price < safe_min or self.organic_price > safe_max:
+        if not hasattr(self, 'organic_price') or not hasattr(self, 'regime_steps_left') or self.organic_price < safe_min or self.organic_price > safe_max:
             self.organic_price = round((safe_min + safe_max) / 2.0, dec)
             self.regime = "RANDOM_WALK"
             self.regime_steps_left = random.randint(3, 7)
@@ -960,13 +1055,13 @@ class MarketMaker:
                 p = round(float(b[0]), 8)
                 total_amt = float(b[1])
                 my_amt = my_bids.get(p, 0.0)
-                ext_amt = total_amt - my_amt
-                if ext_amt > 0.1:
-                    ext_usdt = p * ext_amt
+                ext_amt = max(0.0, total_amt - my_amt)
+                ext_usdt = p * ext_amt
+                if ext_usdt >= 0.50:
                     if raw_top_ext_bid <= 0:
                         raw_top_ext_bid = p
                         raw_top_ext_usdt = ext_usdt
-                    # 최소 $3.0 이상인 호가만 진짜 외부 매수벽으로 인정 (4.5원짜리 미끼 호가 필터링)
+                    # 최소 $1.50 이상인 호가만 진짜 외부 매수벽으로 인정 (소액 미끼 호가 필터링)
                     if ext_usdt >= min_wall_usdt:
                         valid_ext_bid = p
                         break
@@ -974,18 +1069,22 @@ class MarketMaker:
                 continue
 
         external_best_ask = 0.0
+        raw_top_ext_ask_usdt = 0.0
         for a in asks:
             try:
                 p = round(float(a[0]), 8)
                 total_amt = float(a[1])
                 my_amt = my_asks.get(p, 0.0)
-                if (total_amt - my_amt) > 1.0:
+                ext_amt = max(0.0, total_amt - my_amt)
+                ext_usdt = p * ext_amt
+                if ext_amt > 1.0 and ext_usdt >= 0.01:
                     external_best_ask = p
+                    raw_top_ext_ask_usdt = ext_usdt
                     break
             except Exception:
                 continue
 
-        return valid_ext_bid, external_best_ask, open_orders, ob, raw_top_ext_bid, raw_top_ext_usdt
+        return valid_ext_bid, external_best_ask, open_orders, ob, raw_top_ext_bid, raw_top_ext_usdt, raw_top_ext_ask_usdt
 
     def emergency_stop_biconomy(self, reason: str, cancel_ids: list = None, pre_usdt: float = None, pre_air: float = None):
         """
@@ -1053,34 +1152,136 @@ class MarketMaker:
 
     def replenish_buy_walls_if_needed(self):
         """
-        하단 매수벽 20개 점검:
-        체결되거나 누락된 호가가 있으면 자동으로 즉시 재발주하여 20개 완벽 복원
+        [AIR 전용 추가 10단계 매수벽 알고리즘 - 최저 가능 가격부터 오름차순 배치]
+        1. 외부 매수벽 가격 파악 및 제외
+        2. 외부 매수벽을 제외하고 주문 가능한 가장 낮은 가격부터 탐색하여 '추가로 10개'의 봇 매수벽을 $3.00어치씩 생성
+        3. 이미 호가창에 정상 등록된 봇 매수벽은 유지하며, 호가당 1개씩 총 10개의 추가 매수벽을 유지
         """
         symbol = self.config.symbol
         if self.config.exchange.lower() != "biconomy":
             return
         try:
             open_orders = self.get_open_orders(symbol)
-            existing_prices = {
-                round(float(o.get("price", 0)), 8)
-                for o in open_orders
-                if str(o.get("side", "")).lower() == "buy" and float(o.get("price", 0)) > 0
-            }
-            if existing_prices:
-                top_p = max(existing_prices)
-                # 현재 최상단 매수벽 아래로 20개의 연속 호가 생성
-                wall_prices = [round(top_p - i * 0.00000001, 8) for i in range(20)]
-            else:
-                wall_prices = [round(0.00000116 + i * 0.00000001, 8) for i in range(20)]
+            ob = self.get_orderbook(symbol)
+            bids = ob.get("bids", []) if ob else []
+            asks = ob.get("asks", []) if ob else []
 
-            missing = [p for p in wall_prices if p not in existing_prices]
-            if missing:
-                self.log(f"🧱 [매수벽 자동 보충] 누락된 매수벽 {len(missing)}건 감지 ({[f'{p:.8f}' for p in missing]}) -> 자동 재배치 중...")
-                for p in missing:
-                    amt = round(5.05 / p, 2)
-                    self.client.place_order(symbol, 2, p, amt)
-                    time.sleep(0.12)
-                self.log(f"✅ [매수벽 보충 완료] 하단 20개 매수벽 100% 정상 복원 완료")
+            # 1. 본인의 열려 있는 매수 주문 파악 (가격별 주문 ID 및 수량 합산)
+            my_buy_orders = [
+                o for o in open_orders
+                if str(o.get("side", "")).lower() == "buy" and float(o.get("price", 0)) > 0
+            ]
+            my_buy_by_price = {}
+            my_buy_amt_by_price = {}
+            for o in my_buy_orders:
+                p = round(float(o.get("price", 0)), 8)
+                my_buy_by_price.setdefault(p, []).append(str(o.get("id")))
+                my_buy_amt_by_price[p] = my_buy_amt_by_price.get(p, 0.0) + float(o.get("amount", 0))
+
+            # 2. 외부 매수벽 가격 파악 (내 매수 주문 수량을 제외한 순수 외부 매수벽)
+            external_wall_prices = set()
+            for b in bids:
+                try:
+                    p = round(float(b[0]), 8)
+                    total_amt = float(b[1])
+                    my_amt = my_buy_amt_by_price.get(p, 0.0)
+                    ext_amt = max(0.0, total_amt - my_amt)
+                    ext_usdt = p * ext_amt
+                    if ext_usdt >= 0.50:
+                        external_wall_prices.add(p)
+                except Exception:
+                    continue
+
+            num_ext_walls = len(external_wall_prices)
+            wall_usdt = 3.00
+            needed_my_walls = 10
+
+            # 3. 최신 체결가(latest_price) 및 최저 매도호가(best_ask) 파악
+            latest_price = 0.0
+            try:
+                t_resp = requests.get(f"{self.client.base_url}/api/v1/tickers", timeout=4).json()
+                t_items = [t for t in t_resp.get("ticker", []) if t.get("symbol") == symbol]
+                if t_items:
+                    latest_price = float(t_items[0].get("last", 0))
+            except Exception:
+                pass
+            if latest_price <= 0:
+                latest_price = 0.00000001
+
+            tick = 0.00000001
+            # 바이코노미 50% 룰(Error 11024) 준수: 신규 발주 시 최저 주문 허용가 계산
+            min_allowed_price = max(tick, round(math.ceil((latest_price * 0.50) / tick) * tick, 8))
+
+            best_ask = 999.0
+            for a in asks:
+                try:
+                    ap = round(float(a[0]), 8)
+                    if ap > 0:
+                        best_ask = min(best_ask, ap)
+                except Exception:
+                    continue
+
+            # 매수벽 상한선: 최저 매도벽보다 최소 2틱 아래 (바로 위 1틱은 자전거래 자리 확보)
+            max_buy_p = round(best_ask - (2 * tick), 8) if best_ask < 999.0 else 0.00000100
+
+            # 4. 외부 매수벽을 제외하고 제일 낮은 가격부터 오름차순으로 10개 매수벽 목표 가격 산출
+            #    (이미 걸려 있는 내 매수벽 중 외부벽과 겹치지 않는 저가 매수벽은 그대로 보존)
+            existing_valid_my_prices = sorted(
+                p for p in my_buy_by_price.keys()
+                if p not in external_wall_prices and p <= max_buy_p
+            )
+            target_my_order_prices = list(existing_valid_my_prices[:needed_my_walls])
+
+            # 부족분은 주문 가능한 가장 낮은 가격(min_allowed_price)부터 위로 올라가며 채움
+            cur_p = min_allowed_price
+            while len(target_my_order_prices) < needed_my_walls and cur_p <= max_buy_p + 1e-12:
+                p = round(cur_p, 8)
+                if p not in external_wall_prices and p not in target_my_order_prices:
+                    target_my_order_prices.append(p)
+                cur_p = round(cur_p + tick, 8)
+
+            target_my_order_prices.sort()
+            target_price_set = set(target_my_order_prices)
+
+            # 5. 기존 주문 정리 (동일 호가 중복 주문 정리 및 목표 10개 외 잉여 주문 취소)
+            current_active_prices = set()
+            for p, oids in my_buy_by_price.items():
+                if p not in target_price_set:
+                    for oid in oids:
+                        self.cancel_order(oid, symbol)
+                        time.sleep(0.06)
+                else:
+                    current_active_prices.add(p)
+                    for dup_oid in oids[1:]:
+                        self.cancel_order(dup_oid, symbol)
+                        time.sleep(0.06)
+
+            # 6. 신규 발주가 필요한 호가 산출 (제일 낮은 가격부터 순서대로 $3.00 발주)
+            to_place = [p for p in target_my_order_prices if p not in current_active_prices]
+
+            if to_place:
+                self.log(
+                    f"🧱 [추가 매수벽 생성] 외부 매수벽 {num_ext_walls}개({sorted(external_wall_prices)}) 제외 ➔ "
+                    f"최저 가능 가격({to_place[0]:.8f} ~ {to_place[-1]:.8f})에 추가 매수벽 {len(to_place)}개 ($3.00씩) 발주"
+                )
+                for p in to_place:
+                    amt = round(wall_usdt / p, 2)
+                    res = self.client.place_order(symbol, 2, p, amt)
+                    if not (isinstance(res, dict) and res.get("code") == 0):
+                        err_msg = res.get("message", "") if isinstance(res, dict) else str(res)
+                        self.log(f"⚠️ [매수벽 발주 실패] 가격: {p:.8f} (${wall_usdt:.2f}, 수량: {amt:,.2f}) | 오류: {err_msg}")
+                    time.sleep(0.10)
+
+                final_open = self.get_open_orders(symbol)
+                final_my_buys = sorted({
+                    round(float(o.get("price", 0)), 8)
+                    for o in final_open
+                    if str(o.get("side", "")).lower() == "buy" and float(o.get("price", 0)) > 0
+                })
+                total_distinct_walls = len(external_wall_prices.union(final_my_buys))
+                self.log(
+                    f"✅ [매수벽 보충 완료] 외부벽({num_ext_walls}개) + 추가 봇 매수벽({len(final_my_buys)}개: {final_my_buys}) = 총 {total_distinct_walls}개 매수벽 활성"
+                )
         except Exception as e:
             self.log(f"⚠️ 매수벽 점검/보충 오류: {e}")
 
@@ -1088,9 +1289,9 @@ class MarketMaker:
         """
         [사용자 전략 핵심 로직]
         외부인 체결 등으로 거래할 가격이 없을 때:
-        매수벽 20개 중 최상단 가격을 취소하고, 제일 낮은 가격 바로 아래(-1틱)에 신규 매수벽($5.05)을 생성하여
+        매수벽 10개 중 최상단 가격을 취소하고, 제일 낮은 가격 바로 아래(-1틱)에 신규 매수벽($3.00)을 생성하여
         취소된 최상단 호가를 '거래할 빈 자리 가격(vacated_price)'으로 만들어 반환합니다.
-        (매수벽 20개 총액 $101.00 완벽 유지)
+        (매수벽 10개 총액 약 $30.00 완벽 유지)
         """
         symbol = self.config.symbol
         try:
@@ -1101,7 +1302,7 @@ class MarketMaker:
                 if str(o.get("side", "")).lower() == "buy" and float(o.get("price", 0)) > 0
             }
             if not my_buy_orders:
-                return 0.00000135
+                return float(self.config.target_price or 0.00000010)
 
             prices = sorted(my_buy_orders.keys())
             highest_price = prices[-1]
@@ -1112,9 +1313,10 @@ class MarketMaker:
             self.cancel_order(highest_oid, symbol)
             time.sleep(0.12)
 
-            # 2) 가장 낮은 가격 바로 아래(-1틱)에 신규 매수벽 발주 ($5.05)
-            new_lowest_price = round(lowest_price - 0.00000001, 8)
-            amt = round(5.05 / new_lowest_price, 2)
+            # 2) 가장 낮은 가격 바로 아래(-1틱)에 신규 매수벽 발주 ($3.00, 바이코노미 50% 룰 준수)
+            min_allowed_price = round(math.ceil((highest_price * 0.50) / 0.00000001) * 0.00000001, 8)
+            new_lowest_price = max(min_allowed_price, round(lowest_price - 0.00000001, 8))
+            amt = round(3.00 / new_lowest_price, 2)
             self.client.place_order(symbol, 2, new_lowest_price, amt)
             time.sleep(0.15)
 
@@ -1126,12 +1328,59 @@ class MarketMaker:
             return vacated_price
         except Exception as e:
             self.log(f"⚠️ 매수벽 다운시프트 오류: {e}")
-            return 0.00000135
+            return float(self.config.target_price or 0.00000010)
+
+    def resume_bot(self, reason: str = "자가 복구"):
+        """멈춰있거나 쿨다운/서킷브레이커 상태인 봇을 안전 점검 후 즉시 재가동"""
+        try:
+            self.recovery_in_progress = False
+            self.recovery_history = []
+            
+            # 1) 거래소별 안전 호가 점검 (Biconomy는 매수벽 생성 안 함)
+            if self.config.exchange.lower() == "biconomy":
+                self.log(f"🔧 [재가동 점검] 매수벽 생성 없이 최저 가능 가격 $5 자전거래 모드로 재가동합니다. ({reason})")
+            elif self.config.exchange.lower() == "digifinex":
+                self.log(f"🔧 [재가동 점검] 1) 호가창 상/하단 이탈 주문 정리 및 12개 호가망 재구축... ({reason})")
+                try:
+                    ref_t = float(self.config.target_price or getattr(self, "organic_price", 540.0) or 540.0)
+                    self.update_orderbook_seamlessly(center_price=ref_t, levels=12, min_price=self.config.price_min, max_price=self.config.price_max)
+                except Exception as e:
+                    self.log(f"⚠️ 호가망 점검 예외 (무시 후 계속): {e}")
+
+            # 2) 잔고 및 호가창 확인
+            try:
+                pre_bals = self.get_balances()
+                if pre_bals:
+                    base_asset = self.get_base_asset_name()
+                    b_avail = float(pre_bals.get(base_asset, {}).get("available", "0"))
+                    b_freeze = float(pre_bals.get(base_asset, {}).get("freeze", "0"))
+                    self.air_bal = b_avail
+                    self.air_freeze = b_freeze
+                    self.air_total = b_avail + b_freeze
+
+                    u_avail = float(pre_bals.get("USDT", {}).get("available", "0"))
+                    u_freeze = float(pre_bals.get("USDT", {}).get("freeze", "0"))
+                    self.usdt_bal = u_avail
+                    self.usdt_freeze = u_freeze
+                    self.usdt_total = u_avail + u_freeze
+            except Exception as e:
+                self.log(f"⚠️ 잔고 확인 예외: {e}")
+
+            # 3) 봇 자동 재가동
+            self.last_trade_time = time.time()
+            self.config.is_running = True
+            self.last_status = f"Active ({reason})"
+            resume_msg = f"🔄 [봇 재가동 완료] {reason} -> [{self.config.exchange.upper()} {self.config.symbol}] 봇을 정상 재개했습니다!"
+            self.log(resume_msg)
+            self.send_telegram(resume_msg)
+        except Exception as e:
+            self.log(f"⚠️ resume_bot 처리 예외: {e}")
+            self.config.is_running = True
 
     def schedule_auto_recovery(self, reason: str):
         """
         비상 중단 후 30초 쿨다운 ➔ 하단 매수벽 20개 점검/보충 ➔ 자동 재가동
-        (단, 10분 내 5회 이상 연속 중단 시 서킷 브레이커로 자산 보호)
+        (단, 10분 내 5회 이상 연속 중단 시 10분간 서킷 브레이커 발동 후 자동 재가동)
         """
         if not getattr(self.config, "auto_recovery_enabled", True):
             return
@@ -1145,46 +1394,103 @@ class MarketMaker:
         self.recovery_history = [t for t in self.recovery_history if now - t < 600]
         self.recovery_history.append(now)
 
-        # 서킷 브레이커: 10분 내 5회 연속 중단 시 완전 정지
-        if len(self.recovery_history) >= 5:
-            cb_msg = f"🛑 [서킷 브레이커 발동] 10분 내 비상 중단이 5회 연속 발생했습니다. 비정상적인 외부 개입으로부터 자산을 보호하기 위해 자동 재가동을 중지하고 완전 정지합니다."
-            self.log(cb_msg)
-            self.send_telegram(cb_msg)
-            return
+        # 서킷 브레이커 판정: 10분 내 5회 이상 연속 중단 시 10분(600초) 쿨다운 완전 정지 후 자동 재가동
+        is_circuit_breaker = len(self.recovery_history) >= 5
+        cooldown_sec = getattr(self.config, "circuit_breaker_delay", 600) if is_circuit_breaker else getattr(self.config, "auto_recovery_delay", 30)
 
         self.recovery_in_progress = True
-        cooldown_sec = getattr(self.config, "auto_recovery_delay", 30)
+        self.recovery_start_time = now
+        self.cooldown_sec = cooldown_sec
+        self.is_circuit_breaker = is_circuit_breaker
 
         def _recovery_worker():
             try:
-                self.log(f"⏳ [자가 복구 대기] 외부 개입 감지 후 {cooldown_sec}초간 안전 쿨다운 후 봇을 자동으로 재시작합니다...")
-                time.sleep(cooldown_sec)
+                if is_circuit_breaker:
+                    resume_time_str = datetime.fromtimestamp(time.time() + cooldown_sec).strftime("%H:%M:%S")
+                    cb_msg = (
+                        f"🛑 [서킷 브레이커 발동 - 완전 중단] 10분 내 비상 중단이 5회 연속 발생했습니다. "
+                        f"외부 개입으로부터 자산을 보호하기 위해 {cooldown_sec // 60}분간 거래를 완전 중지하고 {cooldown_sec // 60}분 뒤 자동으로 재가동합니다. "
+                        f"(재개 예정 시각: {resume_time_str})"
+                    )
+                    self.log(cb_msg)
+                    self.send_telegram(cb_msg)
+                    self.last_status = f"Circuit Breaker (Cooling down {cooldown_sec // 60}m until {resume_time_str})"
+                else:
+                    self.log(f"⏳ [자가 복구 대기] 외부 개입 감지 후 {cooldown_sec}초간 안전 쿨다운 후 봇을 자동으로 재시작합니다...")
+                    self.last_status = f"Auto Recovery ({cooldown_sec}s Cooldown)"
 
-                # 1) 매수벽 20개 점검 및 보충
-                self.log("🔧 [자가 복구 진행] 1) 하단 매수벽 20개 점검 및 누락분 자동 재배치...")
-                self.replenish_buy_walls_if_needed()
+                # 쿨다운 대기 (1초 단위로 대시보드 상태 갱신)
+                start_cd = time.time()
+                while time.time() - start_cd < cooldown_sec:
+                    if not getattr(self, "recovery_in_progress", False):
+                        # 워치독 등에 의해 조기 해제/재개된 경우
+                        return
+                    rem_sec = int(cooldown_sec - (time.time() - start_cd))
+                    if is_circuit_breaker:
+                        rem_m = rem_sec // 60
+                        rem_s = rem_sec % 60
+                        self.last_status = f"Circuit Breaker (Resumes in {rem_m:02d}:{rem_s:02d})"
+                    else:
+                        self.last_status = f"Auto Recovery ({rem_sec}s)"
+                    time.sleep(1)
 
-                # 2) 잔고 및 호가창 확인
-                self.log("🔧 [자가 복구 진행] 2) 잔고 확인 및 호가 정렬 완료...")
-                pre_bals = self.get_balances()
-                if pre_bals:
-                    base_asset = self.get_base_asset_name()
-                    self.air_bal = float(pre_bals.get(base_asset, {}).get("available", "0"))
-                    self.usdt_bal = float(pre_bals.get("USDT", {}).get("available", "0"))
-                    self.usdt_total = float(pre_bals.get("USDT", {}).get("total", self.usdt_bal))
+                # 서킷 브레이커 해제 시 이력 리셋
+                if is_circuit_breaker:
+                    self.recovery_history = []
+                    self.log(f"🔓 [서킷 브레이커 해제] {cooldown_sec // 60}분 안전 대기가 완료되어 자가 복구 루틴을 시작합니다.")
 
-                # 3) 봇 자동 재가동
-                self.config.is_running = True
-                self.last_status = "Active (Auto-Recovered)"
-                resume_msg = f"🔄 [자가 복구 완료] 비상 상황 후 쿨다운({cooldown_sec}s) 및 안전 점검 완료 -> 자전거래를 자동 재개했습니다!"
-                self.log(resume_msg)
-                self.send_telegram(resume_msg)
+                    # 외부 매도 물량이 소액이면 쿨다운 해제 시 해당 물량을 정리해
+                    # 자전거래가 다시 진행될 수 있도록 한다. 20달러를 초과하는
+                    # 물량에는 절대 개입하지 않는다.
+                    self.buy_small_external_ask_if_safe(max_usdt=20.0)
+
+                label = f"서킷 브레이커({cooldown_sec // 60}분 안전 대기 완료)" if is_circuit_breaker else f"쿨다운({cooldown_sec}초 안전 대기 완료)"
+                self.resume_bot(label)
             except Exception as e:
                 self.log(f"⚠️ 자가 복구 워커 예외: {e}")
-            finally:
                 self.recovery_in_progress = False
 
         threading.Thread(target=_recovery_worker, daemon=True).start()
+
+    def buy_small_external_ask_if_safe(self, max_usdt: float = 20.0) -> bool:
+        """쿨다운 해제 시 최우선 외부 매도 물량이 소액이면 한 번만 매수한다."""
+        symbol = self.config.symbol
+        try:
+            _, external_ask, open_orders, ob, _, _, external_ask_usdt = self.find_external_best_orders(symbol)
+            if external_ask <= 0 or external_ask_usdt <= 0 or external_ask_usdt >= max_usdt:
+                return False
+
+            asks = ob.get("asks", []) if ob else []
+            my_ask_at_price = 0.0
+            for order in open_orders:
+                if str(order.get("side", "")).lower() == "sell" and abs(float(order.get("price", 0)) - external_ask) < 1e-8:
+                    my_ask_at_price += float(order.get("amount", 0))
+            level = next((a for a in asks if abs(float(a[0]) - external_ask) < 1e-8), None)
+            if not level:
+                return False
+
+            external_amount = max(0.0, float(level[1]) - my_ask_at_price)
+            spend = external_ask * external_amount
+            if external_amount <= 0 or spend <= 0 or spend >= max_usdt:
+                return False
+
+            available_usdt = float(getattr(self, "usdt_bal", 0.0) or 0.0)
+            amount = min(external_amount, available_usdt / external_ask if external_ask else 0.0)
+            if amount <= 0:
+                self.log(f"⚠️ [소액 외부매도 자동매수 보류] 가용 USDT 부족 (필요 ${spend:.4f})")
+                return False
+
+            result = self.place_order(symbol, 2, external_ask, amount)
+            if result.get("code") == 0:
+                actual_spend = external_ask * amount
+                msg = f"✅ [소액 외부매도 자동매수] {external_ask:.8f}에서 ${actual_spend:.4f} 매수 완료 후 거래 재개"
+                self.log(msg)
+                self.send_telegram(msg)
+                return True
+            self.log(f"⚠️ [소액 외부매도 자동매수 실패] {result}")
+        except Exception as exc:
+            self.log(f"⚠️ [소액 외부매도 자동매수 예외] {exc}")
+        return False
 
     def execute_biconomy_safe_wash_step(self, custom_usdt: float = None) -> dict:
         """
@@ -1195,7 +1501,9 @@ class MarketMaker:
         """
         symbol = self.config.symbol
         base_asset = self.get_base_asset_name()
-        max_ceiling_price = 0.00000230
+        # 안전 상한선 (설정된 price_max 또는 최근 타겟가의 2.5배)
+        configured_max = float(getattr(self.config, "price_max", 0) or 0)
+        max_ceiling_price = max(configured_max, 0.00000050)
 
         # 0. 자전 전 잔고 스냅샷 확보
         pre_balances = self.get_balances()
@@ -1216,54 +1524,48 @@ class MarketMaker:
         pre_air_total = self.air_total
         pre_usdt_total = self.usdt_total
 
-        if self.usdt_bal < 6.0:
-            self.log(f"⚠️ 가용 USDT 부족 ({self.usdt_bal:.2f} USDT). 대기합니다.")
+        if self.usdt_bal < 5.05:
+            self.log(f"⚠️ 가용 USDT 부족 ({self.usdt_bal:.2f} USDT < $5.05). 대기합니다.")
             return {"status": "error", "message": f"가용 USDT 부족 ({self.usdt_bal:.2f} USDT)"}
 
-        # 1. 외부 최우선 매수호가($3 이상 진짜 매수벽) 및 상단 미끼 호가 탐색
-        ext_bid, ext_ask, pre_open_orders, ob, raw_top_ext_bid, raw_top_ext_usdt = self.find_external_best_orders(symbol, min_wall_usdt=3.0)
+        # 1. 외부 매수벽 최상단 가격 확인 후 그 바로 위(+1틱, 가장 낮은 가능 가격)를 타겟가로 설정
+        ext_bid, ext_ask, pre_open_orders, ob, raw_top_ext_bid, raw_top_ext_usdt, raw_top_ext_ask_usdt = self.find_external_best_orders(symbol, min_wall_usdt=0.50)
         pre_wall_ids = {str(o.get("id")) for o in pre_open_orders if o.get("id")}
 
-        # 내 매수벽(20개) 중 최상단 가격 확인 (기본값 0.00000135)
-        my_buy_prices = [
-            round(float(o.get("price", 0)), 8)
-            for o in pre_open_orders
-            if str(o.get("side", "")).lower() == "buy" and float(o.get("price", 0)) > 0
-        ]
-        my_top_bid = max(my_buy_prices) if my_buy_prices else 0.00000135
-
         tick = 0.00000001
-        # 진짜 외부 매수벽($3 이상, 예: 0.00000135)이 있으면 그 바로 위(0.00000136)에서 거래!
-        # 외부 매수벽이 없으면 내 매수벽 최상단 바로 위에서 거래!
-        if ext_bid > 0:
-            target_price = round(ext_bid + tick, 8)
-            base_bid = ext_bid
-            base_bid_label = f"외부매수벽({ext_bid:.8f}) 바로위"
-        else:
-            # 외부 매수벽이 없는 경우
-            price_ceiling = getattr(self, "last_external_sale_price", None) or 0.00000136
-            candidate_target = round(my_top_bid + tick, 8)
-            if candidate_target > price_ceiling:
-                self.log(
-                    f"⚠️ 타겟 후보({candidate_target:.8f})가 상한선({price_ceiling:.8f})을 초과하여 거래할 가격이 없으므로, "
-                    f"매수벽 20개 중 최상단을 빼고 최하단에 신규 매수벽을 생성하여 빈자리를 만듭니다."
-                )
-                target_price = self.shift_down_buy_walls_and_create_vacant_slot()
-                base_bid = round(target_price - tick, 8)
-                base_bid_label = f"매수벽다운시프트빈자리: {target_price:.8f}"
-            else:
-                target_price = candidate_target
-                base_bid = my_top_bid
-                base_bid_label = f"내매수벽최상단: {my_top_bid:.8f} 바로위"
+        base_bid = ext_bid if ext_bid > 0 else 0.0
+        target_price = round(base_bid + tick, 8) if base_bid > 0 else tick
+        base_bid_label = f"외부매수벽({base_bid:.8f}) 바로위 최저가" if base_bid > 0 else f"최저호가({target_price:.8f})"
+
+        # 만약 외부 매도벽(ext_ask)이 타겟가 이하에 있으면 외부 물량 매수 방지를 위해 매도벽 바로 아래(-1틱)로 안전 적응
+        if ext_ask > 0 and target_price >= round(ext_ask - 1e-9, 8):
+            safe_cap = round(ext_ask - tick, 8)
+            self.log(f"🛡️ [외부 매도벽 안전 회피] 타겟가({target_price:.8f}) 이하에 외부 매도벽({ext_ask:.8f}, ${raw_top_ext_ask_usdt:.2f}) 감지 -> 매도벽 바로 아래({safe_cap:.8f})로 안전 적응")
+            target_price = safe_cap
+
+        # 바이코노미 50% 룰(Error 11024) 사전 점검: 만약 최근 시장 체결가 대비 50% 미만이면 허용 최저가로 안전 단계 체결 후 하향
+        latest_trade_p = 0.0
+        try:
+            t_resp = requests.get(f"{self.client.base_url}/api/v1/tickers", headers={"X-SITE-ID": "127"}, timeout=4).json()
+            t_items = [t for t in t_resp.get("ticker", []) if t.get("symbol") == symbol]
+            if t_items:
+                latest_trade_p = float(t_items[0].get("last", 0))
+        except Exception:
+            pass
+        if latest_trade_p > 0:
+            min_legal_price = round(math.ceil((latest_trade_p * 0.50) / tick) * tick, 8)
+            if target_price < min_legal_price:
+                self.log(f"📉 [50% 호가밴드(11024) 사전 방어] 최근체결가({latest_trade_p:.8f}) 대비 목표가({target_price:.8f})가 50% 미만이므로 허용최저가({min_legal_price:.8f})로 안전 단계 체결 후 하향합니다.")
+                target_price = min_legal_price
 
         self.target_mid = target_price
         self.config.target_price = target_price
 
-        # 🛡️ 방어 1 (미끼 매수호가 감지 차단): 진짜 매수벽(base_bid) 위에 소액 미끼 호가가 걸려 있는 경우에만 차단/정리
+        # 🛡️ 방어 1 (미끼 매수호가 감지 차단)
         if raw_top_ext_bid > base_bid:
-            if raw_top_ext_usdt <= 1.50:
+            if raw_top_ext_usdt < 3.00:
                 self.log(f"🧹 [미끼 매수호가 자동 제거] {raw_top_ext_bid:.8f} (${raw_top_ext_usdt:.4f}) 소액 매수호가 감지 -> 즉시 체결 제거 후 복귀")
-                sweep_amt = round(5.05 / raw_top_ext_bid, 2)
+                sweep_amt = round(max(5.05, (raw_top_ext_usdt + 0.10)) / raw_top_ext_bid, 2)
                 s_res = self.client.place_order(symbol, 1, raw_top_ext_bid, sweep_amt)
                 s_oid = str(s_res.get("result", {}).get("id") or s_res.get("order_id") or "")
                 time.sleep(0.15)
@@ -1272,12 +1574,12 @@ class MarketMaker:
                 time.sleep(0.20)
             else:
                 self.emergency_stop_biconomy(
-                    f"진짜 매수벽({base_bid:.8f}) 위에 소액 미끼 매수호가({raw_top_ext_bid:.8f}, ${raw_top_ext_usdt:.4f}) 감지 -> 고가 유인 원천 차단(발주 0건)",
+                    f"진짜 매수벽({base_bid:.8f}) 위에 대형 외부 매수호가({raw_top_ext_bid:.8f}, ${raw_top_ext_usdt:.4f}) 감지 -> 고가 유인 원천 차단(발주 0건)",
                     pre_usdt=pre_usdt_total, pre_air=pre_air_total
                 )
-                return {"status": "emergency_stop", "message": "소액 미끼 매수호가 감지로 발주 전 즉시 중단"}
+                return {"status": "emergency_stop", "message": "외부 매수호가 감지로 발주 전 즉시 중단"}
 
-        # 🛡️ 방어 2 (최대 상한선 잠금): 타겟가가 안전 상한선(0.00000230)을 초과하면 절대 발주하지 않고 즉시 중단!
+        # 🛡️ 방어 2 (최대 상한선 잠금)
         if target_price > round(max_ceiling_price + 1e-9, 8):
             self.emergency_stop_biconomy(
                 f"타겟가({target_price:.8f})가 안전 상한선({max_ceiling_price:.8f})을 초과 -> 고가 유인 원천 차단(발주 0건)",
@@ -1285,19 +1587,32 @@ class MarketMaker:
             )
             return {"status": "emergency_stop", "message": "안전 상한선 초과로 발주 전 즉시 중단"}
 
-        # 🛡️ 방어 3 (매도벽 충돌 차단): 타겟 가격이 외부 매도호가 이상이면 즉시 중단
+        # 🛡️ 방어 3 (매도벽 충돌 차단 / 소액 미끼 매도 자동 청소)
         if ext_ask > 0 and target_price >= round(ext_ask - 1e-9, 8):
-            self.emergency_stop_biconomy(
-                f"타겟가({target_price:.8f})가 외부 매도1호가({ext_ask:.8f})에 도달/충돌",
-                pre_usdt=pre_usdt_total, pre_air=pre_air_total
-            )
-            return {"status": "emergency_stop", "message": "외부 매도호가 충돌 위험으로 즉시 중단"}
+            if raw_top_ext_ask_usdt < 1.00:
+                self.log(f"🧹 [소액 미끼 매도호가 자동 청소] {ext_ask:.8f} (${raw_top_ext_ask_usdt:.4f}) 소액 매도 감지 -> 최소 주문($5.05)으로 즉시 스윕 체결 후 잔여 회수")
+                sweep_amt = round(5.05 / ext_ask, 2)
+                b_res = self.client.place_order(symbol, 2, ext_ask, sweep_amt)
+                b_oid = str(b_res.get("result", {}).get("id") or b_res.get("order_id") or "")
+                time.sleep(0.20)
+                if b_oid:
+                    self.cancel_order(b_oid, symbol)
+                time.sleep(0.30)
+                self.last_trade_time = time.time()
+                self.log(f"✨ [소액 매도 청소 완료] {ext_ask:.8f} 호가 제거 완료 -> 다음 자전거래 진행")
+                return {"status": "sweep_micro_ask", "message": f"{ext_ask:.8f} 소액 매도 청소 완료"}
+            else:
+                self.emergency_stop_biconomy(
+                    f"타겟가({target_price:.8f})가 외부 매도1호가({ext_ask:.8f}, ${raw_top_ext_ask_usdt:.2f})에 도달/충돌",
+                    pre_usdt=pre_usdt_total, pre_air=pre_air_total
+                )
+                return {"status": "emergency_stop", "message": "외부 매도호가 충돌 위험으로 즉시 중단"}
 
-        # 2. 불규칙 거래 금액 산출 ($5.10 ~ $5.50 사이 불규칙)
+        # 2. 자전거래 금액 산출 ($5.05 어치 매도/매수 자전 - 바이코노미 최소 주문 $5.00 충족)
         if custom_usdt and custom_usdt > 0:
             wash_usdt = round(float(custom_usdt), 4)
         else:
-            wash_usdt = round(random.uniform(5.10, 5.50), 4)
+            wash_usdt = 5.05
         wash_air = round(wash_usdt / target_price, 2)
 
         if self.air_bal < wash_air:
@@ -1338,33 +1653,53 @@ class MarketMaker:
         # 50% 호가 밴드 오류(code: 11024) 발생 시 이전 체결가로부터 타겟가까지 자동 단계적 하향 조정
         if (res_sell.get("code") == 11024 or res_buy.get("code") == 11024):
             try:
-                t_resp = requests.get(f"{self.client.base_url}/api/v1/tickers", timeout=3).json()
+                t_resp = requests.get(f"{self.client.base_url}/api/v1/tickers", timeout=5).json()
                 t_items = [t for t in t_resp.get("ticker", []) if t.get("symbol") == symbol]
                 curr_last = float(t_items[0].get("last", 0)) if t_items else 0
-                if curr_last > target_price * 1.3:
-                    self.log(f"🔄 [호가 밴드(11024) 자동 복귀] 현재가({curr_last:.8f}) -> 타겟가({target_price:.8f}) 단계적 하향 조정")
+                if curr_last > target_price * 1.25:
+                    self.log(f"🔄 [호가 밴드(11024) 자동 복귀] 현재가({curr_last:.8f}) -> 타겟가({target_price:.8f}) 단계적 하향 조정 시작")
                     step_p = round(curr_last * 0.70, 8)
                     while step_p > target_price:
-                        s_res, b_res = self.client.place_simultaneous_wash_pair(symbol, step_p, round(5.15 / step_p, 2), 0.03)
-                        time.sleep(0.35)
-                        # 안전 점검: 단계적 하향 중 혹시라도 미체결 매도가 남지 않도록 즉시 정리
+                        step_wash_air = round(5.15 / step_p, 2)
+                        s_res, b_res = self.client.place_simultaneous_wash_pair(symbol, step_p, step_wash_air, 0.03)
+                        time.sleep(0.40)
+                        # 안전 점검: 단계적 하향 중 미체결 매도가 남지 않도록 즉시 정리
                         s_r = (s_res.get("result") or {})
                         s_id = str(s_r.get("id") or s_res.get("order_id") or "")
-                        if s_id:
-                            time.sleep(0.1)
-                            # 체결 여부 확인 후 미체결이면 즉시 취소
-                            check_orders = self.get_open_orders(symbol)
-                            if any(str(o.get("id")) == s_id for o in check_orders):
-                                self.cancel_order(s_id, symbol)
-                        next_p = round(step_p * 0.75, 8)
+                        b_r = (b_res.get("result") or {})
+                        b_id = str(b_r.get("id") or b_res.get("order_id") or "")
+                        check_orders = self.get_open_orders(symbol)
+                        open_check_ids = {str(o.get("id")) for o in check_orders}
+                        if s_id and s_id in open_check_ids:
+                            self.cancel_order(s_id, symbol)
+                        if b_id and b_id in open_check_ids:
+                            self.cancel_order(b_id, symbol)
+
+                        # 체결 성공 시에만 다음 단계로 하향
+                        if s_res.get("code") == 0 and b_res.get("code") == 0:
+                            next_p = round(step_p * 0.70, 8)
+                        else:
+                            # 1회 재시도 위해 살짝만 조정
+                            next_p = round(step_p * 0.85, 8)
+
                         if next_p <= target_price or next_p == step_p:
                             break
                         step_p = next_p
-                    # 단계적 하향 조정을 모두 마친 후, 타겟가 최종 자전 발주 직전 잔고 기준점을 갱신
+
+                    # 단계적 하향 조정을 모두 마친 후, 거래소 체결 정산 대기(0.6초) 후 실제 잔고(available+freeze)로 기준점 갱신
+                    time.sleep(0.60)
                     pre_step_bals = self.get_balances()
                     if pre_step_bals:
-                        pre_air_total = float(pre_step_bals.get(base_asset, {}).get("total", self.air_total))
-                        pre_usdt_total = float(pre_step_bals.get("USDT", {}).get("total", self.usdt_total))
+                        base_avail = float(pre_step_bals.get(base_asset, {}).get("available", "0"))
+                        base_freeze = float(pre_step_bals.get(base_asset, {}).get("freeze", "0"))
+                        pre_air_total = base_avail + base_freeze
+                        usdt_avail = float(pre_step_bals.get("USDT", {}).get("available", "0"))
+                        usdt_freeze = float(pre_step_bals.get("USDT", {}).get("freeze", "0"))
+                        pre_usdt_total = usdt_avail + usdt_freeze
+                        self.air_total = pre_air_total
+                        self.usdt_total = pre_usdt_total
+                        self.log(f"📊 [하향 후 잔고 기준점 갱신] USDT총액: ${pre_usdt_total:.2f} | {base_asset}총액: {pre_air_total:,.2f}")
+
                     res_sell, res_buy = self.client.place_simultaneous_wash_pair(symbol, target_price, wash_air, head_start_sec=0.03)
             except Exception as e:
                 self.log(f"⚠️ [11024 단계적 하향 예외] {e}")
@@ -1432,14 +1767,29 @@ class MarketMaker:
 
             usdt_diff = abs(self.usdt_total - pre_usdt_total)
             air_diff = abs(self.air_total - pre_air_total)
-            # 수수료(약 $0.01~0.03) 범위를 넘어 $0.50 이상 또는 주문수량의 5% 이상 변동 시 외부 거래로 판정
+            # 수수료(약 $0.01~0.03) 범위를 넘어 $0.50 이상 또는 주문수량의 5% 이상 변동 시
             if usdt_diff > 0.50 or air_diff > (wash_air * 0.05):
-                self.emergency_stop_biconomy(
-                    f"자전 전후 잔고 비정상 변동 감지 (ΔUSDT={usdt_diff:.4f}, Δ{base_asset}={air_diff:,.2f}) - 외부 체결 의심",
-                    pre_usdt=pre_usdt_total, pre_air=pre_air_total
-                )
-                return {"status": "emergency_stop", "message": "외부 물량 체결 감지로 즉시 중단"}
+                # 🛡️ [거래소 비동기 정산 지연 방어] 0.8초 후 잔고 2차 재검증 (Double Check)
+                time.sleep(0.8)
+                re_bals = self.get_balances()
+                if re_bals:
+                    re_air_bal = float(re_bals.get(base_asset, {}).get("available", "0"))
+                    re_air_freeze = float(re_bals.get(base_asset, {}).get("freeze", "0"))
+                    self.air_total = re_air_bal + re_air_freeze
+                    re_usdt_bal = float(re_bals.get("USDT", {}).get("available", "0"))
+                    re_usdt_freeze = float(re_bals.get("USDT", {}).get("freeze", "0"))
+                    self.usdt_total = re_usdt_bal + re_usdt_freeze
+                    usdt_diff = abs(self.usdt_total - pre_usdt_total)
+                    air_diff = abs(self.air_total - pre_air_total)
 
+                if usdt_diff > 0.50 or air_diff > (wash_air * 0.05):
+                    self.emergency_stop_biconomy(
+                        f"자전 전후 잔고 비정상 변동 감지 (ΔUSDT={usdt_diff:.4f}, Δ{base_asset}={air_diff:,.2f}) - 외부 체결 의심",
+                        pre_usdt=pre_usdt_total, pre_air=pre_air_total
+                    )
+                    return {"status": "emergency_stop", "message": "외부 물량 체결 감지로 즉시 중단"}
+
+        self.last_trade_time = time.time()
         self.last_status = f"Active ({target_price:.8f} | ${wash_usdt:.2f})"
         self.log(
             f"✅ [Biconomy 무결점 자전 완료] {base_bid_label} -> 체결가: {target_price:.8f} | "
@@ -1472,28 +1822,37 @@ class MarketMaker:
         if not bids or not asks:
             return {"status": "error", "message": "오더북 데이터를 불러올 수 없습니다."}
             
-        best_bid = float(bids[0][0])
-        best_ask = float(asks[0][0])
-        spread = best_ask - best_bid
-        
-        if spread <= 0.00000002:
-            return {"status": "error", "message": f"스프레드가 너무 좁습니다: {spread:.8f}"}
-
-        # 박스권 절대 강제 방어
+        # 외부 비정상 고가 매도 호가(예: 5000.0) 필터링
         min_p = self.config.price_min or 540.0
         max_p = self.config.price_max or 541.0
         dec = 4 if min_p >= 1.0 else 8
         box_pad = 0.002 if min_p >= 1.0 else (max_p - min_p) * 0.005
-        margin = max(10 ** (-dec), spread * 0.05)
+
+        max_valid_ask = float(max_p)
+        if min_p >= 1.0:
+            ref_t = float(self.config.target_price or 540.0)
+            max_valid_ask = min(max_valid_ask, round(ref_t + 2.0, dec))
+        valid_asks = [a for a in asks if float(a[0]) <= max_valid_ask]
+        best_ask = float(valid_asks[0][0]) if valid_asks else round(best_bid + 0.10, dec)
+        
+        spread = max(0.0, best_ask - best_bid)
+        max_margin = 0.05 if dec == 4 else 0.0001
+        margin = min(max_margin, max(10 ** (-dec), spread * 0.04))
         min_sweep = best_bid + margin
         max_sweep = best_ask - margin
         
         # 외부 물량(5000 등)과 격리: 스프레드 범위를 박스권 내부로 엄격 클램핑
         min_sweep = max(min_sweep, min_p + box_pad)
+        min_sweep = min(min_sweep, max_p - box_pad)
         max_sweep = min(max_sweep, max_p - box_pad)
+        max_sweep = max(max_sweep, min_sweep)
 
         if sweep_price is None or sweep_price <= 0:
-            sweep_price = round((min_sweep + max_sweep) / 2.0, dec)
+            if min_sweep >= max_sweep:
+                sweep_price = round(min_sweep, dec)
+            else:
+                ref_t = float(self.config.target_price or ((min_sweep + max_sweep) / 2.0))
+                sweep_price = round(max(min_sweep, min(ref_t, max_sweep)), dec)
         else:
             sweep_price = round(sweep_price, dec)
             
@@ -1646,7 +2005,7 @@ class MarketMaker:
                 time.sleep(2)
                 continue
 
-            # ── Biconomy (AIR_USDT) 전용 전략 루프 ────────────────────────
+            # ── Biconomy (AIR_USDT) 전용 전략 루프 (매수벽 생성 없이 최저가 $5 자전거래) ──
             if self.config.exchange.lower() == "biconomy":
                 try:
                     self.current_btc_p, self.current_btc_v = self.client.get_btc_stats()
@@ -1654,9 +2013,11 @@ class MarketMaker:
                     if not self.config.is_running or res.get("status") == "emergency_stop":
                         continue
 
-                    # 15초 ~ 30초 불규칙 간격 대기 (0.5초 단위로 정지 신호 반응)
-                    wait_sec = round(random.uniform(15.0, 30.0), 2)
-                    self.log(f"⏱️ [Biconomy 대기] 다음 자전거래까지 {wait_sec:.2f}초 불규칙 대기...")
+                    # 사용자가 설정한 거래빈도(초) 기준 (기본 15초, ±15% 불규칙 지터, 최소 0.5초)
+                    user_interval = max(0.5, float(getattr(self.config, "interval", 15.0) or 15.0))
+                    jitter = min(3.0, max(0.2, user_interval * 0.15))
+                    wait_sec = round(random.uniform(max(0.2, user_interval - jitter), user_interval + jitter), 2)
+                    self.log(f"⏱️ [Biconomy 대기] 설정 거래빈도({user_interval:.1f}초)에 맞춰 {wait_sec:.2f}초 후 다음 자전거래 진행...")
                     waited = 0.0
                     while waited < wait_sec and self.config.is_running:
                         step_s = min(0.5, wait_sec - waited)
@@ -1713,14 +2074,47 @@ class MarketMaker:
                     asks = ob.get('asks', []) if ob else []
                     
                     if not bids or not asks:
-                        self.log("⚠️ 오더북 데이터 대기 중...")
-                        time.sleep(3)
-                        continue
+                        self.log(f"⚠️ [오더북 공백 감지] bids({len(bids)}개) / asks({len(asks)}개) 부족 -> 긴급 호가망 재배치")
+                        ref_t = float(self.config.target_price or getattr(self, "organic_price", 540.0) or 540.0)
+                        self.update_orderbook_seamlessly(center_price=ref_t, levels=12, min_price=self.config.price_min, max_price=self.config.price_max)
+                        time.sleep(1)
+                        ob = self.get_orderbook(symbol)
+                        bids = ob.get('bids', []) if ob else []
+                        asks = ob.get('asks', []) if ob else []
+                        if not bids or not asks:
+                            time.sleep(2)
+                            continue
                         
+                    min_p_cfg = self.config.price_min or 540.0
+                    max_p_cfg = self.config.price_max or 541.0
+                    dec = 4 if min_p_cfg >= 1.0 else 8
+                    scale = 1.0 if min_p_cfg >= 1.0 else max(1e-8, max_p_cfg - min_p_cfg)
+
+                    # 🛡️ 외부 비정상 초고가 매도(예: 5000.0) 필터링
+                    ref_t = float(self.config.target_price or getattr(self, "organic_price", 540.0) or 540.0)
+                    max_allowed_ask = float(max_p_cfg)
+                    if min_p_cfg >= 1.0:
+                        max_allowed_ask = min(max_allowed_ask, round(ref_t + 1.5, dec))
+
+                    valid_asks = [a for a in asks if float(a[0]) <= max_allowed_ask]
+                    if not valid_asks:
+                        self.log(f"⚠️ [정상 매도 호가 공백 감지] 정상 범위(<= {max_allowed_ask:.{dec}f}) 내 매도 호가 부재 -> 기존 이탈 매도 취소 및 호가망 긴급 재배치.")
+                        self.cancel_all_sell_orders(symbol)
+                        time.sleep(0.3)
+                        self.update_orderbook_seamlessly(center_price=ref_t, levels=12, min_price=self.config.price_min, max_price=self.config.price_max)
+                        time.sleep(0.5)
+                        ob = self.get_orderbook(symbol)
+                        asks = ob.get('asks', []) if ob else []
+                        valid_asks = [a for a in asks if float(a[0]) <= max_allowed_ask]
+                        if not valid_asks:
+                            self.log(f"⚠️ [비상 매도 직배치] 긴급 매도 1건 직접 발주 ({round(ref_t + 0.05 * scale, dec):.{dec}f})")
+                            self.place_order(symbol, 1, round(ref_t + 0.05 * scale, dec), self.config.order_amount_min)
+                            time.sleep(1)
+                            continue
+
                     best_bid = float(bids[0][0])
-                    best_ask = float(asks[0][0])
-                    
-                    spread = best_ask - best_bid
+                    best_ask = float(valid_asks[0][0])
+                    spread = max(0.0, best_ask - best_bid)
                     if spread <= 0.00000002:
                         self.log(f"⚠️ 스프레드가 너무 좁아({spread:.8f}) 호가 확장을 대기합니다.")
                         time.sleep(3)
@@ -1728,10 +2122,6 @@ class MarketMaker:
 
                     # 1. 100+ 패턴 다채로운 유기적 가격 엔진으로 다음 체결 목표가 산출
                     target_price = self.calculate_next_organic_price()
-                    min_p_cfg = self.config.price_min or 540.0
-                    max_p_cfg = self.config.price_max or 541.0
-                    dec = 4 if min_p_cfg >= 1.0 else 8
-                    scale = 1.0 if min_p_cfg >= 1.0 else max(1e-8, max_p_cfg - min_p_cfg)
 
                     # 2. 호가창 유동적 동기화:
                     # target_price가 현재 호가 스프레드(best_bid ~ best_ask) 밖이거나 스프레드가 0.07 * scale 이상 벌어졌다면,
@@ -1742,32 +2132,37 @@ class MarketMaker:
                         ob = self.get_orderbook(symbol)
                         bids = ob.get('bids', []) if ob else []
                         asks = ob.get('asks', []) if ob else []
-                        if not bids or not asks:
+                        valid_asks = [a for a in asks if float(a[0]) <= max_allowed_ask]
+                        if not bids or not valid_asks:
                             continue
                         best_bid = float(bids[0][0])
-                        best_ask = float(asks[0][0])
-                        spread = best_ask - best_bid
+                        best_ask = float(valid_asks[0][0])
+                        spread = max(0.0, best_ask - best_bid)
 
                     # 정기적인 12단계 호가 개수 확인 및 자동 보충
                     self.maintain_orderbook_grid(levels=12)
 
-                    # 3. 스윕 체결 가격 결정 (스프레드 내부 안전 마진 클램프)
-                    margin = max(10 ** (-dec), spread * 0.05)
+                    # 3. 스윕 체결 가격 결정 (스프레드 내부 안전 마진 클램프, 최대 마진 0.05 엄격 제한)
+                    max_margin = 0.05 if min_p_cfg >= 1.0 else (0.05 * scale)
+                    margin = min(max_margin, max(10 ** (-dec), spread * 0.04))
                     min_sweep = round(best_bid + margin, dec)
                     max_sweep = round(best_ask - margin, dec)
                     if min_sweep >= max_sweep:
-                        sweep_price = round((best_bid + best_ask) / 2.0, dec)
+                        sweep_price = round(max(min_sweep, min(target_price, max_sweep if max_sweep > best_bid else best_bid + margin)), dec)
                     else:
                         sweep_price = round(max(min_sweep, min(target_price, max_sweep)), dec)
 
-                    # 박스권 절대 강제선
+                    # 박스권 및 안전 타겟 범위 절대 강제선 (외부 고가 매도벽 매수 원천 차단)
                     if self.config.price_min > 0 and self.config.price_max > 0:
                         safe_lo = round(self.config.price_min + 0.05 * scale, dec)
                         safe_hi = round(self.config.price_max - 0.05 * scale, dec)
+                        if min_p_cfg >= 1.0:
+                            safe_hi = min(safe_hi, round(ref_t + 0.20, dec))
                         sweep_price = round(max(safe_lo, min(sweep_price, safe_hi)), dec)
 
                     self.target_mid = sweep_price
-                    self.config.target_price = sweep_price
+                    if not getattr(self.config, "target_price", 0):
+                        self.config.target_price = sweep_price
 
                     # 4. 가용 잔고 갱신 및 불규칙 수량 다양화 (8.5 ~ 25.0 USDT, 고정 패턴 절대 방지)
                     balances = self.get_balances()
@@ -1818,26 +2213,31 @@ class MarketMaker:
                         time.sleep(2)
                         continue
 
-                    # 🛡️ [핵심 방어막] 매수 주문 전 오더북 최저 매도가 및 외부 물량 혼입 정밀 검증
-                    ob_check = self.get_orderbook(symbol)
-                    asks_check = ob_check.get('asks', []) if ob_check else []
+                    # 🛡️ [핵심 방어막] 매수 주문 전 거래소 오더북 반영 대기 및 100% 본인 선매도 일치 정밀 검증
+                    time.sleep(0.15)
+                    matched = False
+                    lowest_ask_now = 0.0
+                    lowest_ask_amt = 0.0
+                    asks_check = []
+                    for _ in range(3):
+                        ob_check = self.get_orderbook(symbol)
+                        asks_check = ob_check.get('asks', []) if ob_check else []
+                        if asks_check:
+                            lowest_ask_now = round(float(asks_check[0][0]), dec)
+                            lowest_ask_amt = float(asks_check[0][1])
+                            if lowest_ask_now == round(sweep_price, dec):
+                                matched = True
+                                break
+                        time.sleep(0.12)
                     
-                    if not asks_check:
+                    if not matched:
                         self.cancel_order(sell_id, symbol)
-                        self.log("⚠️ 오더북 재확인 실패로 매수를 중단하고 선매도를 취소합니다.")
+                        cur_top_ask = float(asks_check[0][0]) if asks_check else 0.0
+                        self.log(f"🚨 [호가 불일치 감지] 최저 매도가({cur_top_ask:.{dec}f})가 본인 선매도가({sweep_price:.{dec}f})와 다릅니다! 외부 고가 매수 방지를 위해 선매도를 즉시 회수합니다.")
                         time.sleep(1)
                         continue
-                        
-                    lowest_ask_now = round(float(asks_check[0][0]), dec)
-                    lowest_ask_amt = float(asks_check[0][1])
-                    
-                    if lowest_ask_now < round(sweep_price, dec):
-                        self.cancel_order(sell_id, symbol)
-                        self.log(f"🚨 [외부 매도 침범 감지] 최저매도가({lowest_ask_now:.{dec}f})가 본인선매도가({sweep_price:.{dec}f})보다 낮습니다! 선매도를 즉시 회수합니다.")
-                        time.sleep(2)
-                        continue
 
-                    if lowest_ask_now == round(sweep_price, dec) and lowest_ask_amt > (wash_air * 1.5):
+                    if lowest_ask_amt > (wash_air * 1.5):
                         self.cancel_order(sell_id, symbol)
                         self.log(f"🚨 [외부 물량 혼입 감지] 동일 호가({sweep_price:.{dec}f})에 타인 물량({lowest_ask_amt:.{amt_dec}f})이 섞여 있어 선매도를 즉시 회수합니다.")
                         time.sleep(2)
@@ -1857,16 +2257,13 @@ class MarketMaker:
                         
                     cycle_washed_usdt += wash_usdt
                     progress = (cycle_washed_usdt / cycle_target_usdt) * 100
+                    self.last_trade_time = time.time()
                     self.log(f"🌊 [{self.config.exchange.upper()} 스윕 체결] 매수벽: {best_bid:.8f} | 매도벽: {best_ask:.8f} | 체결가: {p_str} | {amt_str} {base_asset} (${wash_usdt:.1f}) (진행률: {progress:.1f}%)")
                     
-                    # 불규칙 시간 템포 (2.5 ~ 14.0초 인간/시장 무작위 거래 간격)
-                    pace = random.random()
-                    if pace < 0.25:
-                        actual_sleep = round(random.uniform(2.5, 4.2), 2)
-                    elif pace < 0.85:
-                        actual_sleep = round(random.uniform(4.8, 8.5), 2)
-                    else:
-                        actual_sleep = round(random.uniform(9.0, 14.0), 2)
+                    # 사용자가 설정한 거래빈도(초) 기준 (기본 5.0초, ±15% 불규칙 지터, 최소 0.5초)
+                    user_interval = max(0.5, float(getattr(self.config, "interval", 5.0) or 5.0))
+                    jitter = min(2.0, max(0.1, user_interval * 0.15))
+                    actual_sleep = round(random.uniform(max(0.2, user_interval - jitter), user_interval + jitter), 2)
                     time.sleep(actual_sleep)
                     
                 # 사이클 완료 시
